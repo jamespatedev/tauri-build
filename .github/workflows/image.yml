@@ -1,0 +1,100 @@
+name: Image
+
+# Builds ghcr.io/jamespatedev/tauri-build with the newest release of each toolchain line in `versions`, checks it can
+# build Tauri's Linux dependencies and a cgo program, then pushes it with a build provenance attestation. On pushes to
+# main, monthly (patch releases and Ubuntu security updates), and by hand.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 6 3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/jamespatedev/tauri-build
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The newest Go and Node in each line, with the SHA-256 their sites publish.
+      - id: v
+        run: |
+          set -a; . <(grep -E '^[A-Z]+=' versions); set +a
+          go=$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | jq -c --arg p "go$GO." \
+            '[.[] | select(.stable and (.version | startswith($p)))][0].files[] | select(.os == "linux" and .arch == "amd64" and .kind == "archive")')
+          node=$(curl -fsSL https://nodejs.org/dist/index.json | jq -r --arg p "v$NODE." '[.[] | select(.version | startswith($p))][0].version')
+          node_sha=$(curl -fsSL "https://nodejs.org/dist/$node/SHASUMS256.txt" | awk -v f="node-$node-linux-x64.tar.xz" '$2 == f {print $1}')
+          pnpm=$(curl -fsSL https://registry.npmjs.org/pnpm | jq -r --arg p "$PNPM." '[.versions | keys[] | select(startswith($p) and (contains("-") | not))] | sort_by(split(".") | map(tonumber)) | last')
+          test -n "$go" && test -n "$node_sha" && test "$pnpm" != null
+          {
+            echo "go=$(jq -r '.version | ltrimstr("go")' <<< "$go")"
+            echo "go_sha=$(jq -r .sha256 <<< "$go")"
+            echo "node=${node#v}"
+            echo "node_sha=$node_sha"
+            echo "pnpm=$pnpm"
+            echo "date=$(date -u +%Y%m%d)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: test
+          build-args: &args |
+            GO_VERSION=${{ steps.v.outputs.go }}
+            GO_SHA256=${{ steps.v.outputs.go_sha }}
+            NODE_VERSION=${{ steps.v.outputs.node }}
+            NODE_SHA256=${{ steps.v.outputs.node_sha }}
+            PNPM_VERSION=${{ steps.v.outputs.pnpm }}
+
+      - name: Test
+        run: |
+          docker run --rm test bash -ec '
+            go version | grep -q "go${{ steps.v.outputs.go }} "
+            node --version | grep -qx "v${{ steps.v.outputs.node }}"
+            pnpm --version | grep -qx "${{ steps.v.outputs.pnpm }}"
+            rustc --version
+            pkg-config --exists webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup-3.0 ayatana-appindicator3-0.1 librsvg-2.0
+            cd /tmp && mkdir c && cd c
+            printf "package main\n// int two() { return 2; }\nimport \"C\"\nfunc main() { println(C.two()) }\n" > m.go
+            go mod init c >/dev/null 2>&1 && go build -o c . && ./c
+            cargo new -q --bin r && cd r && cargo add -q gtk@0.18 && cargo add -q webkit2gtk@2 --features v2_40 && cargo build -q && echo built'
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.v.outputs.date }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Rust, Tauri v2 Linux build dependencies, Go ${{ steps.v.outputs.go }} (cgo) and Node ${{ steps.v.outputs.node }} + pnpm ${{ steps.v.outputs.pnpm }}
+            org.opencontainers.image.licenses=MIT
+          build-args: *args
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
