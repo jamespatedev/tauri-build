@@ -1,6 +1,6 @@
 # Toolchain lines to build, one KEY=VALUE per line. Each build takes the newest release in each line (Go and Node are
 # checked against their published SHA-256), so pushes to main and the monthly rebuild pick up patch releases and Ubuntu
 # security updates. Rust is the current stable.
-GO=1.25
+GO=1.26
 NODE=22
 PNPM=12
